@@ -59,10 +59,80 @@ try:  # Telethon es opcional: solo se usa si hay TG_API_ID / TG_API_HASH
 except Exception:
     TELETHON_OK = False
 
+def _load_dotenv() -> None:
+    """Lee un archivo .env (junto al script o en la carpeta actual) sin pisar variables ya definidas."""
+    for d in (os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
+        fp = os.path.join(d, ".env")
+        if not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, encoding="utf-8") as fh:
+                for ln in fh:
+                    ln = ln.strip()
+                    if not ln or ln.startswith("#") or "=" not in ln:
+                        continue
+                    k, v = ln.split("=", 1)
+                    k, v = k.strip().replace("export ", ""), v.strip().strip('"').strip("'")
+                    if k and v and k not in os.environ:
+                        os.environ[k] = v
+        except Exception:
+            pass
+
+
+_load_dotenv()
+
+ENV_EXAMPLE = """# GEWOM — copia este archivo como  .env  (misma carpeta que GEWOM.py), quita el # y pon tu clave.
+# TODO ES OPCIONAL: GEWOM funciona sin ninguna clave. Las claves solo añaden fuentes.
+#
+# --- Fuentes con clave gratuita ---------------------------------------------
+# NASA_FIRMS_KEY=          # focos térmicos NASA  -> https://firms.modaps.eosdis.nasa.gov/api/area/  (gratis)
+# NEWSAPI_KEY=             # noticias globales    -> https://newsapi.org  (plan gratis)
+# OPENSKY_USER=            # tráfico aéreo (más cuota) -> https://opensky-network.org (cuenta gratis)
+# OPENSKY_PASS=
+# ALERTS_UA_TOKEN=         # alerts.in.ua (Ucrania) -> https://alerts.in.ua/api-request
+# GDELT_API_KEY=
+# WORLD_MONITOR_KEY=
+#
+# --- Telegram (lectura nativa, opcional: pip install telethon) --------------
+# TG_API_ID=               # https://my.telegram.org  -> API development tools
+# TG_API_HASH=
+# TG_SESSION=gewom_session
+#
+# --- Avisos externos (cuando salta una alerta crítica) ----------------------
+# NTFY_URL=https://ntfy.sh/tu-tema-secreto     # móvil, sin cuenta -> app ntfy
+# NOTIFY_WEBHOOK_URL=      # Discord/Slack/Teams/etc.
+# TELEGRAM_BOT_TOKEN=      # bot de Telegram (BotFather)
+# TELEGRAM_CHAT_ID=
+#
+# --- Traducción (opcional; sin claves se usa Google gtx + MyMemory) ---------
+# DEEPL_API_KEY=
+# LIBRETRANSLATE_URL=
+# LIBRETRANSLATE_KEY=
+#
+# --- Ajustes ----------------------------------------------------------------
+# MONITOR_HOST=127.0.0.1   # 0.0.0.0 para verlo desde otros dispositivos de tu red
+# MONITOR_PORT=5000
+# REPORT_INTERVAL_MIN=60   # informe automático (0 = desactivado)
+# EXTRA_RSS_FEEDS=Nombre|https://url/feed,Otro|https://url2/rss
+"""
+
+
+def _ensure_env_example() -> None:
+    try:
+        fp = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.example")
+        if not os.path.exists(fp):
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write(ENV_EXAMPLE)
+    except Exception:
+        pass
+
+
+_ensure_env_example()
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.4"
+APP_VERSION = "2.6"
 APP_START = time.time()
 FETCH_LOG = deque(maxlen=120)
 _req_count = {"n": 0}
@@ -838,7 +908,9 @@ def fetch_neptun() -> List[dict]:
     name = "Neptun"
     url = "https://neptun.in.ua/api/tracks"
     try:
-        resp = create_session().get(url, headers=get_headers(), timeout=10)
+        nh = get_headers()
+        nh.update({"Accept": "application/json, text/plain, */*", "Referer": "https://neptun.in.ua/", "Origin": "https://neptun.in.ua"})
+        resp = create_session().get(url, headers=nh, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         tracks = data if isinstance(data, list) else data.get("tracks", [])
@@ -936,6 +1008,19 @@ def fetch_gdelt() -> List[dict]:
         return _fail(name, e)
 
 
+_GDELT_LOCK = threading.Lock()
+_GDELT_LAST = [0.0]
+
+
+def _gdelt_gate():
+    """GDELT solo admite ~1 petición cada 5 s: las espaciamos para que no nos bloquee."""
+    with _GDELT_LOCK:
+        wait = 5.5 - (time.time() - _GDELT_LAST[0])
+        if wait > 0:
+            time.sleep(wait)
+        _GDELT_LAST[0] = time.time()
+
+
 def fetch_gdelt_geo() -> List[dict]:
     """GDELT GEO API pública (sin key): menciones geolocalizadas de ataques."""
     name = "GDELT GEO"
@@ -945,7 +1030,11 @@ def fetch_gdelt_geo() -> List[dict]:
         "format": "GeoJSON", "timespan": "6h", "maxpoints": 150,
     }
     try:
-        resp = create_session().get(url, params=params, headers=get_headers(), timeout=20)
+        _gdelt_gate()
+        resp = create_session().get(url, params=params, headers=get_headers(), timeout=30)
+        if resp.status_code == 404:  # GDELT GEO ha retirado/caído en algunas épocas: no es un fallo de tu equipo
+            logging.getLogger("gewom").warning("GDELT GEO devuelve 404 (servicio no disponible); se omite")
+            return _ok(name, [])
         resp.raise_for_status()
         data = resp.json()
         feats = data.get("features", []) if isinstance(data, dict) else []
@@ -3992,19 +4081,40 @@ def _nearest_place(lat: float, lon: float, maxkm: float = 60.0) -> Optional[Tupl
     return best
 
 
+def _gdacs_items(raw: bytes) -> List[Dict[str, str]]:
+    """Lee el RSS de GDACS aunque venga con XML mal formado (& sin escapar, caracteres raros)."""
+    txt = raw.decode("utf-8", errors="ignore")
+    txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", txt)
+    items: List[Dict[str, str]] = []
+    try:
+        root = ET.fromstring(txt.encode("utf-8"))
+        for it in root.iter("item"):
+            f: Dict[str, str] = {}
+            for c in it:
+                f.setdefault(c.tag.split("}")[-1], (c.text or "").strip())
+            items.append(f)
+        return items
+    except ET.ParseError:
+        pass
+    for blk in re.findall(r"<item>(.*?)</item>", txt, re.S | re.I):  # plan B: extraer campo a campo
+        f = {}
+        for tag, val in re.findall(r"<([A-Za-z0-9_:]+)[^>]*>(.*?)</\1>", blk, re.S):
+            val = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", val, flags=re.S)
+            f.setdefault(tag.split(":")[-1], unescape(val).strip())
+        if f:
+            items.append(f)
+    return items
+
+
 def fetch_gdacs() -> List[dict]:
     """GDACS (ONU/UE): desastres con coordenadas (sin API)."""
     name = "GDACS"
     try:
         r = base.create_session().get("https://www.gdacs.org/xml/rss.xml", headers=base.get_headers(html=True), timeout=15)
         r.raise_for_status()
-        root = ET.fromstring(r.content)
         now = datetime.now(timezone.utc)
         out = []
-        for it in root.iter("item"):
-            f: Dict[str, str] = {}
-            for c in it:
-                f.setdefault(c.tag.split("}")[-1], (c.text or "").strip())
+        for f in _gdacs_items(r.content):
             dt = base._parse_dt_any(f.get("pubDate"))
             if not dt or (now - dt).total_seconds() > 72 * 3600:
                 continue
@@ -4032,8 +4142,9 @@ def fetch_gdelt_doc() -> List[dict]:
     params = {"query": '(missile OR airstrike OR drone OR shelling OR ceasefire OR mobilization OR "state of emergency")',
               "mode": "artlist", "format": "json", "maxrecords": 60, "timespan": "3h", "sort": "datedesc"}
     try:
+        base._gdelt_gate()
         r = base.create_session().get("https://api.gdeltproject.org/api/v2/doc/doc", params=params,
-                                      headers=base.get_headers(), timeout=20)
+                                      headers=base.get_headers(), timeout=35)
         r.raise_for_status()
         arts = r.json().get("articles", [])
         out = []
@@ -5713,7 +5824,7 @@ def _mean_sev_pct(sev_counts: Dict[str, int]) -> float:
     return round(100.0 * sum(SEV_W.get(k, 0) * v for k, v in sev_counts.items()) / (3.0 * tot), 1) if tot else 0.0
 
 
-def _window_stats(rows: List[dict], total: int, sev: Dict[str, int], nsrc: int, fp: int, hours_span_alerts: List[dict]) -> dict:
+def _window_stats(rows: List[dict], total: int, sev: Dict[str, int], nsrc: int, fp: int) -> dict:
     cand = [d for d in rows if d["type"] in CORR_TYPES and is_precise(d) and not d.get("excluded")]
     inc_n = sum(1 for d in cand if d.get("incident_id"))
     places = {d["place"] for d in rows if d.get("place") and d["place"] not in COUNTRY_NAMES}
@@ -5751,8 +5862,8 @@ def compute_analytics(hours: float) -> dict:
     ns_p = _db("SELECT COUNT(DISTINCT source) FROM alerts WHERE detected_at >= ? AND detected_at < ?", (t_prev, t_cur))[0][0]
     fp_c = _db("SELECT COUNT(*) FROM alert_actions WHERE action='fp' AND created_at >= ?", (t_cur,))[0][0]
     fp_p = _db("SELECT COUNT(*) FROM alert_actions WHERE action='fp' AND created_at >= ? AND created_at < ?", (t_prev, t_cur))[0][0]
-    m_cur = _window_stats(cur, sum(sev_c.values()), sev_c, ns_c, fp_c, cur)
-    m_prev = _window_stats(prev, sum(sev_p.values()), sev_p, ns_p, fp_p, prev)
+    m_cur = _window_stats(cur, sum(sev_c.values()), sev_c, ns_c, fp_c)
+    m_prev = _window_stats(prev, sum(sev_p.values()), sev_p, ns_p, fp_p)
 
     # serie temporal exacta (SQL) + sparklines
     bin_h, nb = _bin_plan(hours)
@@ -5796,7 +5907,6 @@ def compute_analytics(hours: float) -> dict:
         types.append(["Otros", sum(n for _t, n in by_type[11:])])
     by_cred = {k or "D": v for k, v in _db("SELECT cred, COUNT(*) FROM alerts WHERE detected_at >= ? GROUP BY 1", (t_cur,))}
     trip = _db("SELECT source, alert_type, severity, COUNT(*) FROM alerts WHERE detected_at >= ? GROUP BY 1,2,3", (t_cur,))
-    top_src = [s for s, _n in sorted(Counter({}).items())]
     sc: Counter = Counter()
     tc: Counter = Counter()
     for s, t, sv, n in trip:
@@ -6144,6 +6254,7 @@ init_v26_db()
 EXTRA_UI26 = r"""<script>
 /* ===================== GEWOM v2.6 — interfaz ===================== */
 const $=id=>document.getElementById(id);
+const sk=v=>String(v==null?'':v).replace(/[^A-Za-z0-9_:.\-]/g,'');
 function mapOn(){try{if(typeof map!=='undefined'&&map&&map.on)map.on.apply(map,arguments);}catch(e){console.warn('mapOn',e);}}
 const SEV_COL={critical:'#ff3344',high:'#ff8800',medium:'#ffcc00',low:'#9aa7bd'};
 const TYPE_COL={missile_alert:'#ff3344',air_raid:'#ff6677',kyiv_alert:'#ff3344',drone_missile_track:'#ff8800',seismic_explosion:'#aa66ff',explosion_candidate:'#c77dff',nuclear_test_candidate:'#ff00aa',earthquake:'#4488ff',thermal_anomaly:'#ffaa33',official_statement:'#2cf5a6',telegram_signal:'#5ee7ff',news:'#8aa4d6',war_news:'#8aa4d6',news_geo:'#8aa4d6',state_media:'#ffd60a',natural_event:'#00ccff',disaster:'#00ccff',flight_activity:'#cccccc',acled_conflict:'#ff66aa',conflict_event:'#ff66aa'};
@@ -6176,7 +6287,7 @@ function svgIcon(type,sev,size){
  return ic;
 }
 const BOLT_ICON={url:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48"><circle cx="12" cy="12" r="11" fill="rgba(0,40,50,.9)" stroke="#5ee7ff" stroke-width="1.6"/><g transform="translate(5 5) scale(.58)" fill="#5ee7ff" stroke="#5ee7ff" stroke-width="2" stroke-linejoin="round"><path d="M13 2 L4 14 L11 14 L9 22 L18 10 L11 10 Z"/></g></svg>'),width:48,height:48,anchorY:24};
-function iconSize(sev){return sev==='critical'?30:sev==='high'?26:sev==='medium'?22:18;}
+function iconSize(sev){return sev==='critical'?34:sev==='high'?29:sev==='medium'?25:21;}
 function sevColArr(sev){const h=SEV_COL[sev]||SEV_COL.low;return [parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)];}
 
 /* ---------- estilos + estructura ---------- */
@@ -6186,7 +6297,7 @@ st.textContent=`.tabs{overflow-x:auto}.tab{flex:0 0 auto!important;padding:10px 
 #dossier{position:absolute;top:12px;right:calc(min(var(--sbw,450px),70vw) + 8px);width:390px;max-height:calc(100% - 24px);overflow:auto;background:var(--bg-panel);border:1px solid var(--border);border-radius:4px;z-index:30;display:none;font-size:11px;padding:10px}
 #dossier h4{font-size:10px;color:var(--yellow);margin:10px 0 4px;text-transform:uppercase}
 #graphOv{position:absolute;top:0;left:0;right:var(--sbw,450px);bottom:0;background:#0b0f1a;z-index:25;display:none}
-#graphCy{position:absolute;inset:44px 0 0 0}
+#graphCy{position:absolute;top:44px;left:0;bottom:0;right:300px}
 #graphBar{position:absolute;top:0;left:0;right:0;height:44px;display:flex;gap:6px;align-items:center;padding:0 10px;background:var(--bg-panel);border-bottom:1px solid var(--border);flex-wrap:wrap;z-index:2}
 #graphSide{position:absolute;top:44px;right:0;width:300px;bottom:0;background:var(--bg-panel);border-left:1px solid var(--border);overflow:auto;padding:10px;font-size:11px;z-index:2}
 #graphLeg{position:absolute;left:10px;bottom:10px;background:rgba(17,17,17,.9);border:1px solid var(--border);padding:6px;font-size:10px;z-index:2;border-radius:3px}
@@ -6202,6 +6313,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:10px}table.tb th,table.tb
 .chipc{display:inline-block;border:1px solid var(--border);padding:1px 8px;margin:2px;border-radius:10px;font-size:10px;cursor:pointer;user-select:none}.chipc.on{border-color:var(--green);color:var(--green)}
 #sbToggle{position:absolute;top:50%;right:var(--sbw,450px);width:14px;height:48px;background:var(--bg-panel);border:1px solid var(--border);border-right:none;color:var(--dim);cursor:pointer;z-index:40;font-size:10px;border-radius:3px 0 0 3px}
 @media (prefers-reduced-motion: reduce){.pulse-off{display:none}}
+.cwrap{position:relative;width:100%;height:230px}.cwrap.tall{height:280px}.cwrap canvas{max-width:100%}
 .sidebar{width:var(--sbw,450px)!important;max-width:100%;position:relative}
 .zoom-controls{right:calc(var(--sbw,450px) + 12px)!important}
 #sbDrag{position:absolute;left:-3px;top:0;bottom:0;width:7px;cursor:col-resize;z-index:41;background:transparent}#sbDrag:hover,#sbDrag.on{background:rgba(0,255,136,.35)}
@@ -6240,15 +6352,20 @@ side.insertAdjacentHTML('beforeend',`
  <div class="frow" style="margin-bottom:8px"><span id="acCnt" class="hint" style="flex:1"></span><button class="btn" onclick="exportActions()">⬇ CSV</button></div>
  <div id="acTbl"></div>
 </div>`);
-side.insertAdjacentHTML('afterbegin','<div id="sbDrag" title="Arrastra para cambiar el ancho"></div><div id="sbBar"><span class="sp">PANEL</span><button class="btn" data-m="min" title="Ocultar panel">◀ OCULTAR</button><button class="btn" data-m="normal" title="Tamaño normal">▭ NORMAL</button><button class="btn" data-m="half" title="Mitad de la pantalla">◧ MITAD</button><button class="btn" data-m="full" title="Pantalla completa del panel">⛶ COMPLETO</button></div><div id="qBar"><button class="btn" onclick="loadData(true)" title="Forzar actualización de todas las fuentes">⟳ ACTUALIZAR</button><button class="btn" id="qCrit" onclick="qCritical()" title="Ver solo críticos">🔴 CRÍTICOS</button><button class="btn" onclick="qCorr()" title="Solo alertas con cruce de fuentes">🔗 CRUZADAS</button><button class="btn" onclick="qNow()" title="Última hora">⏱ 1 H</button><button class="btn" onclick="qZone()" title="Dibujar zona en el mapa">▭ ZONA</button><button class="btn" onclick="qPause()" title="Pausar / reanudar auto-refresco">⏯ PAUSA</button><button class="btn" onclick="qCopy()" title="Copiar resumen al portapapeles">📋 COPIAR</button><button class="btn" onclick="qSum()" title="Resumen rápido (top críticos)">📝 RESUMEN</button><button class="btn" onclick="window.open(\'/api/report?format=html\',\'_blank\',\'noopener\')" title="Abrir informe de situación">📄 INFORME</button><button class="btn" onclick="location.href=\'/api/export?format=csv&hours=24\'">⬇ CSV</button><button class="btn" onclick="location.href=\'/api/export?format=geojson&hours=24\'">⬇ GEOJSON</button><button class="btn" onclick="qFs()" title="Pantalla completa del navegador">🖥 PANTALLA</button><button class="btn btn-red" onclick="resetFilters()">↺ FILTROS</button></div>');
+side.insertAdjacentHTML('afterbegin','<div id="sbDrag" title="Arrastra para cambiar el ancho"></div><div id="sbBar"><span class="sp">PANEL</span><button class="btn" data-m="min" title="Ocultar panel">◀ OCULTAR</button><button class="btn" data-m="normal" title="Tamaño normal">▭ NORMAL</button><button class="btn" data-m="half" title="Mitad de la pantalla">◧ MITAD</button><button class="btn" data-m="full" title="Pantalla completa del panel">⛶ COMPLETO</button></div><div id="qBar"><button class="btn" onclick="loadData(true)" title="Forzar actualización de todas las fuentes">⟳ ACTUALIZAR</button><button class="btn" id="qCrit" onclick="qCritical()" title="Ver solo críticos">🔴 CRÍTICOS</button><button class="btn" onclick="qCorr()" title="Solo alertas con cruce de fuentes">🔗 CRUZADAS</button><select id="qAge" class="fi" style="flex:0 0 auto;width:auto;font-size:9px;padding:3px" title="Ventana de tiempo" onchange="setAge(this.value)"></select><button class="btn" onclick="qZone()" title="Dibujar zona en el mapa">▭ ZONA</button><button class="btn" onclick="qPause()" title="Pausar / reanudar auto-refresco">⏯ PAUSA</button><button class="btn" onclick="qCopy()" title="Copiar resumen al portapapeles">📋 COPIAR</button><button class="btn" onclick="qSum()" title="Resumen rápido (top críticos)">📝 RESUMEN</button><button class="btn" onclick="window.open(\'/api/report?format=html\',\'_blank\',\'noopener\')" title="Abrir informe de situación">📄 INFORME</button><button class="btn" onclick="location.href=\'/api/export?format=csv&hours=24\'">⬇ CSV</button><button class="btn" onclick="location.href=\'/api/export?format=geojson&hours=24\'">⬇ GEOJSON</button><button class="btn" onclick="qFs()" title="Pantalla completa del navegador">🖥 PANTALLA</button><button class="btn btn-red" onclick="resetFilters()">↺ FILTROS</button></div>');
 main.insertAdjacentHTML('beforeend','<div id="dossier"></div><div id="graphOv"><div id="graphBar"></div><div id="graphCy"></div><div id="graphLeg"></div><div id="graphSide"><div class="hint">Haz clic en un nodo.</div></div></div><div id="mapLegend"></div><button id="sbToggle" title="Mostrar/ocultar panel">▶</button>');
 document.querySelector('.map-controls').insertAdjacentHTML('beforeend','<button class="btn" id="btnLeg" onclick="toggleLegend()">LEYENDA</button><button class="btn" id="btnTrk" onclick="toggleTracks()">TRAYECT.</button>');
 ['analytics','graph','actions'].forEach(n=>tabs.querySelector('.tab[data-tab="'+n+'"]').addEventListener('click',()=>openTab(n)));
 document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>{if(t.dataset.tab!=='graph')hideGraph();}));
 })();
 
+/* ---------- gráficos: altura fija (no crecen al ensanchar el panel ni al hacer zoom) ---------- */
+function wrapCanvases(){document.querySelectorAll('.chart-box > canvas').forEach(cv=>{
+ const tall=/Severity|Cred|chRadar|anRadar|chPolar|chartC|anCred/i.test(cv.id);
+ const w=document.createElement('div');w.className='cwrap'+(tall?' tall':'');cv.parentNode.insertBefore(w,cv);w.appendChild(cv);});}
+wrapCanvases();
 /* ---------- Chart.js: tema + tooltips en español ---------- */
-if(window.Chart){Chart.defaults.color='#dbe4f5';Chart.defaults.borderColor='#243152';
+if(window.Chart){Chart.defaults.maintainAspectRatio=false;Chart.defaults.color='#dbe4f5';Chart.defaults.borderColor='#243152';
  Chart.defaults.plugins.tooltip.callbacks.label=function(c){const t=c.chart.config.type;if(t==='doughnut'||t==='pie'){const tot=c.dataset.data.reduce((a,b)=>a+b,0)||1;return c.label+': '+c.raw+' ('+(100*c.raw/tot).toFixed(1)+'%)';}
   const v=(c.raw&&typeof c.raw==='object')?(c.raw.y!=null?c.raw.y:c.raw.x):c.raw;return (c.dataset.label?c.dataset.label+': ':'')+v;};}
 
@@ -6262,15 +6379,18 @@ const _loadScripts={};
 function loadScript(url){return _loadScripts[url]||(_loadScripts[url]=new Promise((res,rej)=>{const s=document.createElement('script');s.src=url;s.onload=res;s.onerror=()=>rej(new Error('No se pudo cargar '+url));document.head.appendChild(s);}));}
 
 /* ---------- filtros avanzados (persisten en localStorage: gewom_filters) ---------- */
-const F_DEF={ageIdx:0,minProb:0,cred:{A:1,B:1,C:1,D:1},onlyCorr:false,minSrc:1,showFP:false,showDel:false,showMerged:false,region:'',zone:null};
-const AGE_STEPS=[0,5,15,30,60,180,720,1440];
+const F_DEF={ageMin:0,minProb:0,cred:{A:1,B:1,C:1,D:1},onlyCorr:false,minSrc:1,showFP:false,showDel:false,showMerged:false,region:'',zone:null};
+const AGE_OPTS=[[0,'Todo (sin límite)'],[60,'Última 1 hora'],[180,'Últimas 3 horas'],[360,'Últimas 6 horas'],[720,'Últimas 12 horas'],[1440,'Últimas 24 horas'],[2880,'Últimas 48 horas'],[4320,'Últimas 72 horas'],[10080,'Últimos 7 días (168 h)']];
+const AGE_HTML=AGE_OPTS.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('');
+{const q=document.getElementById('qAge');if(q)q.innerHTML=AGE_HTML;}
+function setAge(v){F.ageMin=+v||0;saveF();syncFilterUI();onFilterChange();}
 let F=JSON.parse(JSON.stringify(F_DEF));
 try{const s=localStorage.getItem('gewom_filters');if(s)F=Object.assign(JSON.parse(JSON.stringify(F_DEF)),JSON.parse(s));}catch(e){}
 function saveF(){try{localStorage.setItem('gewom_filters',JSON.stringify(F));}catch(e){}}
 function buildFilterPanel(){
  if($('fAdv'))return;
  $('fSearch').closest('.filterbar').insertAdjacentHTML('beforeend',`<details class="fadv" id="fAdv"><summary>⚙ Filtros avanzados</summary>
- <label>Antigüedad: <b id="fAgeL">todo</b><input id="fAge" type="range" min="0" max="7" step="1" style="flex:1"></label>
+ <label>Antigüedad: <select id="fAge" class="fi" style="flex:1">${AGE_HTML}</select></label>
  <label>Escalada ≥ <b id="fProbL">0</b>%<input id="fProb" type="range" min="0" max="100" step="5" style="flex:1"></label>
  <div id="fCredChips"></div>
  <label><input id="fOnlyCorr" type="checkbox"> solo correlacionados</label>
@@ -6281,7 +6401,7 @@ function buildFilterPanel(){
  <div class="frow"><select id="fReg" class="fi"></select></div>
  <div class="frow"><button class="btn" id="btnDraw" onclick="startDraw()">▭ DIBUJAR ZONA</button><button class="btn" onclick="clearZone()">LIMPIAR ZONA</button><button class="btn btn-red" onclick="resetFilters()">RESTABLECER</button></div></details>`);
  const bind=(id,ev,fn)=>$(id).addEventListener(ev,()=>{fn();saveF();syncFilterUI();onFilterChange();});
- bind('fAge','input',()=>F.ageIdx=+$('fAge').value); bind('fProb','input',()=>F.minProb=+$('fProb').value);
+ bind('fAge','change',()=>F.ageMin=+$('fAge').value); bind('fProb','input',()=>F.minProb=+$('fProb').value);
  bind('fOnlyCorr','change',()=>F.onlyCorr=$('fOnlyCorr').checked); bind('fSrc2','input',()=>F.minSrc=+$('fSrc2').value);
  bind('fShowFP','change',()=>F.showFP=$('fShowFP').checked); bind('fShowDel','change',()=>F.showDel=$('fShowDel').checked); bind('fShowMer','change',()=>F.showMerged=$('fShowMer').checked);
  bind('fReg','change',()=>F.region=$('fReg').value);
@@ -6291,7 +6411,7 @@ function buildFilterPanel(){
 }
 function syncFilterUI(){
  if(!$('fAdv'))return;
- $('fAge').value=F.ageIdx;$('fAgeL').textContent=AGE_STEPS[F.ageIdx]?AGE_STEPS[F.ageIdx]+' min':'todo';
+ $('fAge').value=String(F.ageMin||0);if($('qAge'))$('qAge').value=String(F.ageMin||0);
  $('fProb').value=F.minProb;$('fProbL').textContent=F.minProb;$('fOnlyCorr').checked=F.onlyCorr;$('fSrc2').value=F.minSrc;$('fSrcL').textContent=F.minSrc;
  $('fShowFP').checked=F.showFP;$('fShowDel').checked=F.showDel;$('fShowMer').checked=F.showMerged;
  $('fCredChips').querySelectorAll('.chipc').forEach(ch=>ch.classList.toggle('on',!!F.cred[ch.dataset.c]));
@@ -6302,7 +6422,7 @@ function syncFilterUI(){
 function resetFilters(){F=JSON.parse(JSON.stringify(F_DEF));try{localStorage.removeItem('gewom_filters');}catch(e){}clearZone(true);syncFilterUI();onFilterChange();toast('Filtros restablecidos');}
 function getVisible(){
  const q=($('fSearch').value||'').trim().toLowerCase(), sev=$('fSev').value, src=$('fSrc').value, typ=$('fType').value, cred=$('fCred').value, grp=($('fGrp')||{}).value||'';
- const ageMax=AGE_STEPS[F.ageIdx]*60, z=F.zone;
+ const ageMax=(F.ageMin||0)*60, z=F.zone;
  return baseAlerts().filter(a=>{
   if(sev&&a.severity!==sev)return false; if(src&&a.source!==src)return false;
   if(typ&&!(typeGroup(a)===typ||(typ==='sismo'&&typeGroup(a)==='explosion')))return false;
@@ -6366,17 +6486,17 @@ function renderDossier(d){
  const a=d.alert||{},sev=a.severity||'low',col=SEV_COL[sev];
  const svg=`<svg viewBox="0 0 24 24" width="22" height="22" style="vertical-align:middle" fill="${col}" fill-opacity=".35" stroke="${col}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICON_PATH[ICON_ALIAS[a.type]||a.type]||ICON_PATH.dflt}</svg>`;
  const rel=d.related||[];
- const tl=rel.length?`<div style="position:relative;height:30px;border-bottom:1px solid #444;margin:6px 4px 14px"><div style="position:absolute;left:50%;top:0;height:30px;border-left:1px dashed #888"></div>${rel.map((r,i)=>`<span title="${esc(r.source)}" style="position:absolute;left:${50+(r.dt_min/30)*46}%;top:${8+(i%3)*7}px;width:9px;height:9px;border-radius:50%;background:${SEV_COL[r.severity]||'#999'};cursor:pointer" onclick="openDossier({fingerprint:'${esc(r.fingerprint)}'})"></span>`).join('')}<span style="position:absolute;left:0;top:20px;font-size:8px;opacity:.6">-30 min</span><span style="position:absolute;right:0;top:20px;font-size:8px;opacity:.6">+30 min</span></div>`:'<div class="hint">Sin eventos relacionados (±30 min, ±150 km).</div>';
+ const tl=rel.length?`<div style="position:relative;height:30px;border-bottom:1px solid #444;margin:6px 4px 14px"><div style="position:absolute;left:50%;top:0;height:30px;border-left:1px dashed #888"></div>${rel.map((r,i)=>`<span title="${esc(r.source)}" style="position:absolute;left:${50+(r.dt_min/30)*46}%;top:${8+(i%3)*7}px;width:9px;height:9px;border-radius:50%;background:${SEV_COL[r.severity]||'#999'};cursor:pointer" onclick="openDossier({fingerprint:'${sk(r.fingerprint)}'})"></span>`).join('')}<span style="position:absolute;left:0;top:20px;font-size:8px;opacity:.6">-30 min</span><span style="position:absolute;right:0;top:20px;font-size:8px;opacity:.6">+30 min</span></div>`:'<div class="hint">Sin eventos relacionados (±30 min, ±150 km).</div>';
  const fac=(a.esc_factors||[]).map(f=>`<div>${f[1]>0?'<span style="color:#ff8800">＋':'<span style="color:#00ff88">−'}${Math.abs(f[1]).toFixed(1)}</span> ${esc(f[0])}</div>`).join('');
  const k=a.fingerprint||'';
  $('dossier').innerHTML=`<div class="frow" style="justify-content:space-between"><b>${svg} ${esc(a.type||'')} · ${esc(a.place||a.region||'')}</b><button class="btn sm" onclick="hideDossier()">✕</button></div>
  <div><span class="sevtag" style="color:${col};border-color:${col}">${esc(sev)}</span> <span class="credtag cred-${esc(a.cred||'D')}">${esc(a.cred||'D')}</span> Escalada <b>${a.prob_escalada!=null?Number(a.prob_escalada).toFixed(0)+'%':'—'}</b> · score ${a.score!=null?a.score:'—'}</div>
  <div class="tt-b">${esc(a.description||'')}</div><div class="hint">${esc(fmtDateTime(a.detected_at))} · ${esc(ageTxt(a.detected_at))} · ${esc(a.source||'')}</div>${d.note?`<div class="hint" style="color:var(--orange)">${esc(d.note)}</div>`:''}
- <h4>Timeline (±30 min, ±150 km)</h4>${tl}${rel.slice(0,8).map(r=>`<div class="tg-msg" style="cursor:pointer" onclick="openDossier({fingerprint:'${esc(r.fingerprint)}'})"><span class="tm">${r.dt_min>0?'+':''}${r.dt_min} min · ${r.dist_km} km</span> <b>${esc(r.source)}</b> — ${esc(r.description)}</div>`).join('')}
+ <h4>Timeline (±30 min, ±150 km)</h4>${tl}${rel.slice(0,8).map(r=>`<div class="tg-msg" style="cursor:pointer" onclick="openDossier({fingerprint:'${sk(r.fingerprint)}'})"><span class="tm">${r.dt_min>0?'+':''}${r.dt_min} min · ${r.dist_km} km</span> <b>${esc(r.source)}</b> — ${esc(r.description)}</div>`).join('')}
  <h4>Fuentes que lo reportan</h4>${(d.sources||[]).map(s=>`<div class="tg-msg"><span class="credtag cred-${esc(s.cred)}">${esc(s.cred)}</span> <b>${esc(s.source)}</b> <span class="tm">${esc(fmtTime(s.detected_at))}</span>${s.dup_of?' <span class="sevtag">duplicado</span>':''}${safeUrl(s.link)?` <a class="lnk" href="${esc(safeUrl(s.link))}" target="_blank" rel="noopener">↗</a>`:''}</div>`).join('')||'<div class="hint">—</div>'}
- <h4>Correlaciones</h4>${(d.correlations||[]).slice(0,8).map(c=>`<div class="tg-msg" style="cursor:pointer" onclick="openDossier({fingerprint:'${esc(c.fingerprint)}'})"><b>${esc(c.source)}</b> — ${esc(c.description.slice(0,90))}<div class="meta">por qué: ${esc(c.why.join(' · '))}</div></div>`).join('')||'<div class="hint">Sin correlaciones.</div>'}
+ <h4>Correlaciones</h4>${(d.correlations||[]).slice(0,8).map(c=>`<div class="tg-msg" style="cursor:pointer" onclick="openDossier({fingerprint:'${sk(c.fingerprint)}'})"><b>${esc(c.source)}</b> — ${esc(c.description.slice(0,90))}<div class="meta">por qué: ${esc(c.why.join(' · '))}</div></div>`).join('')||'<div class="hint">Sin correlaciones.</div>'}
  <h4>Probabilidad de escalada (índice heurístico)</h4><div class="frow">${miniGauge(a.prob_escalada||0)}<div style="flex:1;font-size:10px">${fac||'—'}</div></div><div class="hint">Heurística explicable (log-odds aditivo). No es un modelo entrenado ni una probabilidad calibrada.</div>
- <h4>Acciones</h4><div class="frow"><button class="btn" onclick="alertAction('${esc(k)}','fp')">🚫 FP</button><button class="btn btn-red" onclick="alertAction('${esc(k)}','deleted')">🗑 ELIMINAR</button><button class="btn" onclick="openMerge('${esc(k)}')">🔗 FUSIONAR CON...</button><button class="btn" onclick="copyJson('${esc(k)}')">📋 COPIAR JSON</button></div>
+ <h4>Acciones</h4><div class="frow"><button class="btn" onclick="alertAction('${sk(k)}','fp')">🚫 FP</button><button class="btn btn-red" onclick="alertAction('${sk(k)}','deleted')">🗑 ELIMINAR</button><button class="btn" onclick="openMerge('${sk(k)}')">🔗 FUSIONAR CON...</button><button class="btn" onclick="copyJson('${sk(k)}')">📋 COPIAR JSON</button></div>
  <h4>Histórico (auditoría)</h4>${(d.audit||[]).map(x=>`<div class="tg-msg"><span class="tm">${esc(fmtDateTime(x.created_at))}</span> ${esc(x.action)} ${esc(x.reason||'')}</div>`).join('')||'<div class="hint">Sin acciones previas.</div>'}`;
  window._dossierAlert=a;
 }
@@ -6389,12 +6509,75 @@ async function openMerge(key){
    const r=await fetch('/api/alerts/merge-duplicates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keep:key,merge:ks})});const jj=await r.json();m.remove();toast(r.ok?'Fusionados: '+jj.merged:(jj.error||'Error'));refreshAfterAction();};
  }catch(e){toast('Error: '+e.message);}
 }
+function openCluster(o){
+ const SO={critical:3,high:2,medium:1,low:0};
+ const list=o.items.slice().sort((a,b)=>(SO[b.severity]||0)-(SO[a.severity]||0)||(b.score||0)-(a.score||0)||String(b.detected_at).localeCompare(String(a.detected_at)));
+ const m=document.createElement('div');m.className='modal';
+ m.innerHTML=`<div style="width:620px"><div class="frow" style="justify-content:space-between"><h4 style="color:var(--yellow);margin:0">📍 ${list.length} alertas en esta zona</h4><span><button class="btn sm" id="clZoom">🔍 ACERCAR</button> <button class="btn sm" id="clX">✕</button></span></div><div class="hint">Haz clic en cualquiera para abrir su ficha completa.</div><div id="clList"></div></div>`;
+ document.body.appendChild(m);
+ const box=m.querySelector('#clList');
+ list.slice(0,200).forEach(a=>{const d=document.createElement('div');d.className='tg-msg';d.style.cssText='cursor:pointer;border-left:4px solid '+(SEV_COL[a.severity]||'#999')+';padding-left:6px';
+  d.innerHTML=`<span class="credtag cred-${esc(a.cred||'D')}">${esc(a.cred||'D')}</span> <b>${esc(a.source)}</b> <span class="sevtag" style="color:${SEV_COL[a.severity]||'#999'}">${esc(a.severity)}</span> <span class="tm">${esc(fmtTime(a.detected_at))}</span><div>${esc(String(a.description||'').slice(0,160))}</div>`;
+  d.onclick=()=>{m.remove();openDossier(a);};box.appendChild(d);});
+ m.querySelector('#clX').onclick=()=>m.remove();m.addEventListener('click',e=>{if(e.target===m)m.remove();});
+ m.querySelector('#clZoom').onclick=()=>{m.remove();map.flyTo({center:o.coordinates,zoom:Math.min(map.getZoom()+2.5,11),duration:700});};
+}
 function focusIdx(i){const a=visibleList[i];if(!a)return;if(hasGeo(a))map.flyTo({center:[Number(a.lon),Number(a.lat)],zoom:6,duration:1000});openDossier(a);}
 function clickFn(info){const o=info&&info.object;if(!o)return;
- if(o.kind==='cluster'){map.flyTo({center:o.coordinates,zoom:Math.min(map.getZoom()+2.5,11),duration:700});return;}
+ if(o.kind==='cluster'){openCluster(o);return;}
  if(o.kind==='incident'){new maplibregl.Popup({closeButton:true,maxWidth:'360px'}).setLngLat(o.coordinates).setHTML(`<div style="color:#111;font-family:'Courier New',monospace;font-size:11px">${incidentHtml(o.inc)}</div>`).addTo(map);return;}
  openDossier(o.a);}
 
+/* ---------- tooltip al pasar el ratón (alertas, clusters e incidentes) ---------- */
+let hovering=false;
+function tipFn(info){
+ try{
+  const o=info&&info.object; if(!o)return null;
+  let html;
+  if(o.kind==='cluster'){
+   const SO={critical:3,high:2,medium:1,low:0};
+   const top=o.items.slice().sort((a,b)=>(SO[b.severity]||0)-(SO[a.severity]||0)||(b.score||0)-(a.score||0)).slice(0,6);
+   html=`<div class="tt-h">📍 ${o.n} alertas agrupadas · máx. <span class="sevtag">${esc(o.sev)}</span></div><div class="tt-m">${Object.keys(o.types).sort((x,y)=>o.types[y]-o.types[x]).map(t=>esc((TYPE_EMOJI[t]||'•')+' '+t+' ×'+o.types[t])).join(' · ')}</div>`+
+    top.map(a=>`<div class="tt-b"><b>${esc(a.source)}</b> <span class="sevtag">${esc(a.severity)}</span> ${esc(String(a.description||'').slice(0,90))}</div>`).join('')+`<div class="tt-m" style="margin-top:4px">clic = abrir la lista completa de este grupo</div>`;
+  }else if(o.kind==='incident'){html=incidentHtml(o.inc);}
+  else if(o.a){html=detailHtml(o.a,nearOf(o));}
+  else return null;
+  return {html,style:{background:'#111',border:'1px solid #4488ff',color:'#e0e0e0',fontFamily:'Courier New,monospace',fontSize:'11px',maxWidth:'380px',whiteSpace:'normal',padding:'8px',borderRadius:'4px',zIndex:'1000'}};
+ }catch(e){console.warn('tooltip',e);return null;}
+}
+/* ---------- detección propia de puntos (hover + clic) — funciona con TODOS los símbolos ---------- */
+let hitItems=[],hitRaf=0,ringEl=null,tipEl=null;
+const SEVN={critical:3,high:2,medium:1,low:0};
+function spreadStacks(arr){
+ const g=new Map();arr.forEach(p=>{const k=p.coordinates[0].toFixed(3)+','+p.coordinates[1].toFixed(3);let l=g.get(k);if(!l){l=[];g.set(k,l);}l.push(p);});
+ g.forEach(l=>{l.sort((a,b)=>(SEVN[b.a.severity]||0)-(SEVN[a.a.severity]||0));
+  l.forEach((p,i)=>{if(i===0){p.off=[0,0];return;}const ring=1+Math.floor((i-1)/10),idx=(i-1)%10,ang=2*Math.PI*idx/10+ring*0.55;p.off=[Math.cos(ang)*30*ring,Math.sin(ang)*30*ring];});});
+}
+function hitTest(pt){
+ let best=null,bd=1e9;
+ for(const it of hitItems){const q=map.project(it.coordinates);const dx=q.x+(it.off?it.off[0]:0)-pt.x,dy=q.y+(it.off?it.off[1]:0)-pt.y;const d=Math.hypot(dx,dy);
+  const r=it.kind==='cluster'?26:Math.max(13,iconSize(it.a.severity)/2+4);if(d<r&&d<bd){bd=d;best=it;}}
+ if(!best&&showLinks&&lastIncidents){for(const i of lastIncidents){const q=map.project([i.lon,i.lat]);if(Math.hypot(q.x-pt.x,q.y-pt.y)<18){return {kind:'incident',coordinates:[i.lon,i.lat],inc:i,off:[0,0]};}}}
+ return best;
+}
+function ensureHoverEls(){
+ if(!tipEl){tipEl=document.createElement('div');tipEl.id='gwTip';tipEl.style.cssText='position:fixed;z-index:700;display:none;pointer-events:none;max-width:400px';document.body.appendChild(tipEl);
+  ringEl=document.createElement('div');ringEl.style.cssText='position:fixed;z-index:650;display:none;pointer-events:none;width:42px;height:42px;margin:-21px 0 0 -21px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 12px #fff8';document.body.appendChild(ringEl);}
+}
+function hideHover(){hovering=false;if(tipEl)tipEl.style.display='none';if(ringEl)ringEl.style.display='none';try{map.getCanvas().style.cursor=drawing?'crosshair':'';}catch(e){}}
+function showHover(it,ev){
+ ensureHoverEls();const t=tipFn({object:it});if(!t){hideHover();return;}hovering=true;
+ tipEl.innerHTML=t.html;Object.assign(tipEl.style,t.style,{display:'block',position:'fixed',pointerEvents:'none',zIndex:'700'});
+ let x=ev.clientX+16,y=ev.clientY+16;const w=tipEl.offsetWidth,h=tipEl.offsetHeight;
+ if(x+w>window.innerWidth-8)x=ev.clientX-w-16;if(y+h>window.innerHeight-8)y=Math.max(8,window.innerHeight-h-8);
+ tipEl.style.left=Math.max(8,x)+'px';tipEl.style.top=Math.max(8,y)+'px';
+ const q=map.project(it.coordinates),r=map.getCanvas().getBoundingClientRect();
+ ringEl.style.left=(r.left+q.x+(it.off?it.off[0]:0))+'px';ringEl.style.top=(r.top+q.y+(it.off?it.off[1]:0))+'px';ringEl.style.display='block';
+ map.getCanvas().style.cursor='pointer';
+}
+mapOn('mousemove',e=>{if(drawing)return;cancelAnimationFrame(hitRaf);const ev=e.originalEvent;hitRaf=requestAnimationFrame(()=>{const it=hitTest(e.point);if(it)showHover(it,ev);else hideHover();});});
+mapOn('mouseout',()=>hideHover());mapOn('movestart',()=>hideHover());
+mapOn('click',e=>{if(drawing)return;const it=hitTest(e.point);if(it){hideHover();clickFn({object:it});}});
 /* ---------- mapa: iconos SVG, clusters, pulso, trayectorias, cono de incertidumbre ---------- */
 let showTracks=false,pulseTimer=null,baseLayers=[],pulseData={crit:[],cones:[]},moveT=null;
 const REDUCED=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -6405,11 +6588,11 @@ function clusterPts(pts){
  if(map.getZoom()>=9)return {singles:pts,clusters:[]};
  const grid=new Map();pts.forEach(p=>{const q=map.project(p.coordinates);const k=Math.floor(q.x/50)+':'+Math.floor(q.y/50);let g=grid.get(k);if(!g){g=[];grid.set(k,g);}g.push(p);});
  const singles=[],clusters=[];
- grid.forEach(g=>{if(g.length<2){singles.push(g[0]);return;}
+ grid.forEach(g=>{if(g.length<3){g.forEach(p=>singles.push(p));return;}
   const cnt={},sevMax={critical:3,high:2,medium:1,low:0};let ms='low',lo=0,la=0;
   g.forEach(p=>{cnt[p.a.type]=(cnt[p.a.type]||0)+1;if(sevMax[p.a.severity]>sevMax[ms])ms=p.a.severity;lo+=p.coordinates[0];la+=p.coordinates[1];});
   const dom=Object.keys(cnt).sort((x,y)=>cnt[y]-cnt[x])[0];
-  clusters.push({kind:'cluster',coordinates:[lo/g.length,la/g.length],n:g.length,dom,sev:ms,types:cnt});});
+  clusters.push({kind:'cluster',coordinates:[lo/g.length,la/g.length],n:g.length,dom,sev:ms,types:cnt,items:g.map(p=>p.a)});});
  return {singles,clusters};
 }
 function updateMap(){
@@ -6417,7 +6600,7 @@ function updateMap(){
  const pts=getVisible().filter(hasGeo).map(a=>({kind:'alert',coordinates:[Number(a.lon),Number(a.lat)],a,grp:typeGroup(a)}));
  lastPts=pts;initOverlay();
  if(!overlay){updateMapFallback2(pts);return;}
- const {singles,clusters}=clusterPts(pts);const layers=[];
+ const {singles,clusters}=clusterPts(pts);const layers=[];spreadStacks(singles);clusters.forEach(c=>{c.off=[0,0];});hitItems=singles.concat(clusters);
  if(showHeat&&deck.HeatmapLayer)layers.push(new deck.HeatmapLayer({id:'heat',data:pts,getPosition:d=>d.coordinates,getWeight:d=>({critical:4,high:2.5,medium:1.2,low:.5}[d.a.severity]||.5),radiusPixels:45,intensity:1.4,threshold:0.05}));
  if(showLinks&&lastIncidents.length){
   const links=[],incPts=lastIncidents.map(i=>({kind:'incident',coordinates:[i.lon,i.lat],inc:i}));
@@ -6428,17 +6611,17 @@ function updateMap(){
  if(showTracks&&deck.PathLayer){const tr=pts.filter(p=>Array.isArray(p.a.track)&&p.a.track.length>1);
   layers.push(new deck.PathLayer({id:'tracks',data:tr,getPath:d=>d.a.track.map(t=>[t[1],t[0]]),getColor:d=>sevColArr(d.a.severity).concat([200]),getWidth:2,widthUnits:'pixels'}));
   layers.push(new deck.ScatterplotLayer({id:'trkpts',data:tr.flatMap(p=>p.a.track.map(t=>({coordinates:[t[1],t[0]],sev:p.a.severity}))),getPosition:d=>d.coordinates,getFillColor:d=>sevColArr(d.sev),radiusUnits:'pixels',getRadius:3}));}
- layers.push(new deck.IconLayer({id:'icons',data:singles,getPosition:d=>d.coordinates,getIcon:d=>svgIcon(d.a.type,d.a.severity),getSize:d=>iconSize(d.a.severity),sizeUnits:'pixels',pickable:true,autoHighlight:true,highlightColor:[255,255,255,90]}));
+ layers.push(new deck.IconLayer({id:'icons',data:singles,getPosition:d=>d.coordinates,getIcon:d=>svgIcon(d.a.type,d.a.severity),getSize:d=>iconSize(d.a.severity),getPixelOffset:d=>d.off||[0,0],sizeUnits:'pixels',pickable:false}));
  const corr=singles.filter(p=>p.a.incident_id||(p.a.tags||[]).includes('correlado'));
- if(corr.length)layers.push(new deck.IconLayer({id:'bolts',data:corr,getPosition:d=>d.coordinates,getIcon:()=>BOLT_ICON,getSize:12,sizeUnits:'pixels',getPixelOffset:[11,-11],pickable:false}));
+ if(corr.length)layers.push(new deck.IconLayer({id:'bolts',data:corr,getPosition:d=>d.coordinates,getIcon:()=>BOLT_ICON,getSize:12,sizeUnits:'pixels',getPixelOffset:d=>[(d.off?d.off[0]:0)+11,(d.off?d.off[1]:0)-11],pickable:false}));
  if(clusters.length){
   layers.push(new deck.ScatterplotLayer({id:'clcirc',data:clusters,getPosition:d=>d.coordinates,radiusUnits:'pixels',getRadius:d=>18+Math.min(14,Math.log2(d.n)*4),getFillColor:d=>sevColArr(d.sev).concat([90]),stroked:true,getLineColor:d=>sevColArr(d.sev).concat([255]),lineWidthMinPixels:2,pickable:true}));
   layers.push(new deck.IconLayer({id:'clicon',data:clusters,getPosition:d=>d.coordinates,getIcon:d=>svgIcon(d.dom,d.sev),getSize:22,sizeUnits:'pixels',pickable:false}));
   if(deck.TextLayer)layers.push(new deck.TextLayer({id:'cltxt',data:clusters,getPosition:d=>d.coordinates,getText:d=>String(d.n),getSize:13,sizeUnits:'pixels',getColor:[255,255,255,255],getPixelOffset:[0,-26],fontWeight:'bold',background:true,getBackgroundColor:[10,10,10,200],pickable:false}));}
  baseLayers=layers;
- pulseData.crit=singles.filter(p=>p.a.severity==='critical');
+ pulseData.crit=singles.filter(p=>p.a.severity==='critical'&&!(p.off&&(p.off[0]||p.off[1])));
  pulseData.cones=singles.filter(p=>p.a.type==='explosion_candidate');
- overlay.setProps({layers:pulseLayers(0).concat(layers),getTooltip:tipFn,onClick:clickFn,pickingRadius:8});
+ overlay.setProps({layers:pulseLayers(0).concat(layers),getTooltip:()=>null,onClick:null,onHover:null});
  startPulse();
 }
 function pulseLayers(t){
@@ -6450,7 +6633,7 @@ function pulseLayers(t){
 function startPulse(){
  if(pulseTimer){clearInterval(pulseTimer);pulseTimer=null;}
  if(REDUCED||!overlay||(!pulseData.crit.length&&!pulseData.cones.length))return;
- pulseTimer=setInterval(()=>{if(document.hidden)return;const t=(Date.now()%1800)/1800;overlay.setProps({layers:pulseLayers(t).concat(baseLayers)});},110);
+ pulseTimer=setInterval(()=>{if(document.hidden||hovering)return;const t=(Date.now()%1800)/1800;overlay.setProps({layers:pulseLayers(t).concat(baseLayers)});},110);
 }
 mapOn('zoomend',()=>updateMap());
 mapOn('moveend',()=>{clearTimeout(moveT);moveT=setTimeout(()=>{if(map.getZoom()<9)updateMap();},150);});
@@ -6462,9 +6645,9 @@ function gaugeSvg(v,state,parts){
  const arc=(f,t,c)=>{const a1=Math.PI*(1-f/100),a2=Math.PI*(1-t/100);return `<path d="M${100+80*Math.cos(a1)} ${100-80*Math.sin(a1)} A80 80 0 0 1 ${100+80*Math.cos(a2)} ${100-80*Math.sin(a2)}" fill="none" stroke="${c}" stroke-width="14"/>`;};
  return `<svg viewBox="0 0 200 118" width="100%" style="max-width:300px;display:block;margin:auto">${arc(0,33,'#00ff88')}${arc(33,66,'#ffcc00')}${arc(66,100,'#ff3344')}<line x1="100" y1="100" x2="${nx.toFixed(1)}" y2="${ny.toFixed(1)}" stroke="#fff" stroke-width="3"/><circle cx="100" cy="100" r="5" fill="#fff"/><text x="100" y="92" text-anchor="middle" fill="#fff" font-size="22" font-weight="bold" dy="-18">${Math.round(v)}</text></svg><div style="text-align:center;font-size:13px;font-weight:bold">Estado: ${esc(state)}</div><div class="hint" style="text-align:center">40% severidad media (${parts.severidad_media}) · 30% correlación (${parts.correlacion}) · 20% diversidad (${parts.diversidad}) · 10% críticos (${parts.criticos})</div>`;
 }
-const centerPlugin={id:'centerTxt',afterDraw(ch){if(ch.config.type!=='doughnut'||!ch.options.plugins.centerTxt)return;const{ctx,chartArea:{left,right,top,bottom}}=ch;ctx.save();ctx.fillStyle='#dbe4f5';ctx.font='bold 20px Courier New';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(ch.options.plugins.centerTxt.text,(left+right)/2,(top+bottom)/2);ctx.restore();}};
-const peaksPlugin={id:'peaksLn',afterDatasetsDraw(ch){const pk=ch.options.plugins.peaksLn&&ch.options.plugins.peaksLn.idx;if(!pk)return;const{ctx,scales:{x},chartArea:{top,bottom}}=ch;ctx.save();ctx.strokeStyle='rgba(255,51,68,.55)';ctx.setLineDash([4,4]);pk.forEach(i=>{const px=x.getPixelForValue(i);ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bottom);ctx.stroke();});ctx.restore();}};
-const totalsPlugin={id:'totalsEnd',afterDatasetsDraw(ch){if(!ch.options.plugins.totalsEnd)return;const{ctx}=ch;ctx.save();ctx.fillStyle='#dbe4f5';ctx.font='10px Courier New';const last=ch.data.datasets.length-1;ch.getDatasetMeta(last).data.forEach((bar,i)=>{const t=ch.data.datasets.reduce((s,d)=>s+(d.data[i]||0),0);ctx.fillText(t,bar.x+4,bar.y+3);});ctx.restore();}};
+const centerPlugin={id:'centerTxt',afterDraw(ch){const ct=ch.options.plugins&&ch.options.plugins.centerTxt;if(ch.config.type!=='doughnut'||!ct||ct.text==null||ct.text==='')return;const{ctx,chartArea:{left,right,top,bottom}}=ch;ctx.save();ctx.fillStyle='#dbe4f5';ctx.font='bold 20px Courier New';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(ct.text,(left+right)/2,(top+bottom)/2);ctx.restore();}};
+const peaksPlugin={id:'peaksLn',afterDatasetsDraw(ch){const pk=ch.options.plugins&&ch.options.plugins.peaksLn&&ch.options.plugins.peaksLn.idx;if(!pk)return;const{ctx,scales:{x},chartArea:{top,bottom}}=ch;ctx.save();ctx.strokeStyle='rgba(255,51,68,.55)';ctx.setLineDash([4,4]);pk.forEach(i=>{const px=x.getPixelForValue(i);ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bottom);ctx.stroke();});ctx.restore();}};
+const totalsPlugin={id:'totalsEnd',afterDatasetsDraw(ch){if(!(ch.options.plugins&&ch.options.plugins.totalsEnd))return;const{ctx}=ch;ctx.save();ctx.fillStyle='#dbe4f5';ctx.font='10px Courier New';const last=ch.data.datasets.length-1;ch.getDatasetMeta(last).data.forEach((bar,i)=>{const t=ch.data.datasets.reduce((s,d)=>s+(d.data[i]||0),0);ctx.fillText(t,bar.x+4,bar.y+3);});ctx.restore();}};
 if(window.Chart)Chart.register(centerPlugin,peaksPlugin,totalsPlugin);
 let topSort={k:'score',dir:-1},lastAna=null;
 async function loadAnalytics(){
@@ -6504,7 +6687,7 @@ function renderCalendar(cal,days){
 function renderTop(){
  const rows=((lastAna||{}).top10||[]).slice().sort((a,b)=>topSort.dir*((a[topSort.k]>b[topSort.k])-(a[topSort.k]<b[topSort.k])));
  const th=(k,l)=>`<th onclick="topSort={k:'${k}',dir:topSort.k==='${k}'?-topSort.dir:-1};renderTop()">${l}${topSort.k===k?(topSort.dir<0?' ▼':' ▲'):''}</th>`;
- $('anTop').innerHTML=rows.length?`<table class="tb"><tr><th></th><th>Región/Fuente</th>${th('score','Score')}${th('prob','% escal.')}${th('detected_at','Hora')}<th></th></tr>`+rows.map(r=>`<tr style="cursor:pointer" onclick="openDossier({fingerprint:'${esc(r.fingerprint)}',type:'${esc(r.type)}',severity:'${esc(r.severity)}',description:'${esc(r.description.replace(/'/g,' '))}',source:'${esc(r.source)}',detected_at:'${esc(r.detected_at)}'})"><td>${TYPE_EMOJI[r.type]||'•'}</td><td>${esc(r.region)}<div class="meta">${esc(r.source)}</div></td><td>${r.score}</td><td>${Number(r.prob).toFixed(0)}%</td><td>${esc(fmtTime(r.detected_at))}</td><td onclick="event.stopPropagation()"><button class="btn sm" onclick="alertAction('${esc(r.fingerprint)}','fp')">🚫 FP</button> <button class="btn sm btn-red" onclick="alertAction('${esc(r.fingerprint)}','deleted')">🗑</button></td></tr>`).join('')+'</table>':'<div class="hint">Sin alertas.</div>';
+ $('anTop').innerHTML=rows.length?`<table class="tb"><tr><th></th><th>Región/Fuente</th>${th('score','Score')}${th('prob','% escal.')}${th('detected_at','Hora')}<th></th></tr>`+rows.map(r=>`<tr style="cursor:pointer" data-fp="${esc(r.fingerprint)}" onclick="openDossier({fingerprint:this.dataset.fp})"><td>${TYPE_EMOJI[r.type]||'•'}</td><td>${esc(r.region)}<div class="meta">${esc(r.source)}</div></td><td>${r.score}</td><td>${Number(r.prob).toFixed(0)}%</td><td>${esc(fmtTime(r.detected_at))}</td><td onclick="event.stopPropagation()"><button class="btn sm" onclick="alertAction('${sk(r.fingerprint)}','fp')">🚫 FP</button> <button class="btn sm btn-red" onclick="alertAction('${sk(r.fingerprint)}','deleted')">🗑</button></td></tr>`).join('')+'</table>':'<div class="hint">Sin alertas.</div>';
 }
 async function renderSankey(sk){
  const box=$('anSankey');
@@ -6536,11 +6719,12 @@ async function openGraph(){
  try{const r=await fetch('/api/graph?hours='+gHours+'&all='+(gOnlyCorr?0:1));const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
   if(cy){cy.destroy();cy=null;}
   cy=cytoscape({container:$('graphCy'),elements:{nodes:j.nodes,edges:j.edges},wheelSensitivity:.3,
-   style:[{selector:'node',style:{'width':n=>20+(n.data('score')/10)*3,'height':n=>20+(n.data('score')/10)*3,'background-color':'data(color)','border-width':2,'border-color':'#0b0f1a','label':n=>(TYPE_EMOJI[n.data('type')]||'•')+' '+(n.data('place')||'').slice(0,12),'font-size':9,'color':'#dbe4f5','text-valign':'bottom','text-margin-y':3,'text-outline-color':'#0b0f1a','text-outline-width':2}},
+   style:[{selector:'node',style:{'width':n=>12+(n.data('score')||0)*0.22,'height':n=>12+(n.data('score')||0)*0.22,'background-color':'data(color)','border-width':2,'border-color':'#0b0f1a','label':n=>(TYPE_EMOJI[n.data('type')]||'•')+' '+(n.data('place')||'').slice(0,12),'font-size':9,'min-zoomed-font-size':7,'color':'#dbe4f5','text-valign':'bottom','text-margin-y':3,'text-outline-color':'#0b0f1a','text-outline-width':2}},
     {selector:'node[?fp]',style:{'border-style':'dashed','border-color':'#9aa7bd','border-width':3,'opacity':.7}},
-    {selector:'edge',style:{'width':e=>1+e.data('strength'),'curve-style':'bezier','line-fill':'linear-gradient','line-gradient-stop-colors':e=>[e.source().data('color'),e.target().data('color')],'line-gradient-stop-positions':'0% 100%','opacity':.8}},
-    {selector:'.dim',style:{'opacity':.12}},{selector:'node:selected',style:{'border-color':'#fff','border-width':4}},{selector:'edge.pulse',style:{'opacity':.25}}],
-   layout:{name:'cose',animate:true,animationDuration:700,nodeRepulsion:()=>9000,idealEdgeLength:()=>70}});
+    {selector:'edge',style:{'width':e=>Math.min(3,0.6+0.4*(e.data('strength')||1)),'curve-style':'haystack','haystack-radius':0,'line-color':e=>e.source().data('color'),'opacity':.38}},
+    {selector:'.dim',style:{'opacity':.12}},{selector:'node:selected',style:{'border-color':'#fff','border-width':4}},{selector:'edge.pulse',style:{'opacity':.12}}],
+   layout:{name:'cose',animate:false,fit:true,padding:40,randomize:true,componentSpacing:90,nodeRepulsion:()=>14000,idealEdgeLength:()=>60,nodeOverlap:12,numIter:1200}});
+  cy.resize();cy.fit(undefined,40);
   cy.on('tap','node',e=>selectGraphNode(e.target));cy.on('tap',e=>{if(e.target===cy){cy.elements().removeClass('dim');$('graphSide').innerHTML='<div class="hint">Haz clic en un nodo.</div>';}});
   cy.on('dbltap','node',e=>{$('fSearch').value=e.target.data('place')||e.target.data('type');onFilterChange();toast('Panel filtrado por '+$('fSearch').value);});
   applyGraphFilter();
@@ -6555,7 +6739,7 @@ function selectGraphNode(n){
  $('graphSide').innerHTML=`<b>${TYPE_EMOJI[d.type]||''} ${esc(d.type)} · ${esc(d.place)}</b><div><span class="sevtag" style="color:${d.color};border-color:${d.color}">${esc(d.severity)}</span> <span class="credtag cred-${esc(d.cred)}">${esc(d.cred)}</span> escalada ${Number(d.prob).toFixed(0)}% · score ${d.score}${d.fp?' · <b>FP</b>':''}</div>
  <div class="tt-b">${esc(d.description)}</div><div class="hint">${esc(fmtDateTime(d.detected_at))} · ${esc(d.source)}</div>
  <h4 style="color:var(--yellow);font-size:10px">VECINOS CORRELACIONADOS (${neigh.length})</h4>${neigh.map(x=>`<div class="tg-msg" style="cursor:pointer" data-id="${esc(x.id)}" onclick="cy.getElementById(this.dataset.id).emit('tap')"><b>${esc(x.source)}</b> — ${esc(x.description.slice(0,80))}</div>`).join('')||'<div class="hint">—</div>'}
- <div class="frow" style="margin-top:8px"><button class="btn" onclick="graphToMap('${esc(d.id)}')">VER EN EL MAPA</button><button class="btn" onclick="alertAction('${esc(d.id)}','fp')">🚫 FP</button><button class="btn btn-red" onclick="alertAction('${esc(d.id)}','deleted')">🗑</button></div>`;
+ <div class="frow" style="margin-top:8px"><button class="btn" onclick="graphToMap('${sk(d.id)}')">VER EN EL MAPA</button><button class="btn" onclick="alertAction('${sk(d.id)}','fp')">🚫 FP</button><button class="btn btn-red" onclick="alertAction('${sk(d.id)}','deleted')">🗑</button></div>`;
 }
 function graphToMap(id){const n=cy&&cy.getElementById(id);if(!n||!n.length)return;const d=n.data();hideGraph();document.querySelector('.tab[data-tab="feed"]').click();if(d.lat!=null&&d.lon!=null)map.flyTo({center:[+d.lon,+d.lat],zoom:7,duration:900});openDossier({fingerprint:id,type:d.type,severity:d.severity,description:d.description,source:d.source,detected_at:d.detected_at,place:d.place});}
 
@@ -6570,7 +6754,7 @@ function setSbWidth(w,persist){
  document.body.classList.toggle('sb-full',w>=mainW-2);document.body.classList.toggle('sb-wide',w>=700);
  $('sbToggle').textContent=w<40?'◀':'▶';
  if(persist){try{localStorage.setItem('gewom_sbw',String(w));}catch(e){}}
- clearTimeout(setSbWidth._t);setSbWidth._t=setTimeout(()=>{try{map.resize();}catch(e){}},80);
+ clearTimeout(setSbWidth._t);setSbWidth._t=setTimeout(()=>{try{map.resize();}catch(e){}try{if(cy){cy.resize();cy.fit(undefined,40);}}catch(e){}},120);
 }
 function setSbMode(m){const mw=document.querySelector('.main').clientWidth||window.innerWidth;setSbWidth(m==='min'?0:m==='half'?mw/2:m==='full'?mw:450,true);}
 document.querySelectorAll('#sbBar .btn').forEach(b=>b.addEventListener('click',()=>setSbMode(b.dataset.m)));
@@ -6585,7 +6769,6 @@ try{const w=parseInt(localStorage.getItem('gewom_sbw')||'',10);if(isFinite(w))se
 /* ---------- botones rápidos ---------- */
 function qCritical(){const on=$('fSev').value==='critical';$('fSev').value=on?'':'critical';$('qCrit').classList.toggle('active',!on);onFilterChange();}
 function qCorr(){F.onlyCorr=!F.onlyCorr;saveF();syncFilterUI();onFilterChange();toast(F.onlyCorr?'Solo cruzadas':'Todas');}
-function qNow(){F.ageIdx=F.ageIdx===4?0:4;saveF();syncFilterUI();onFilterChange();toast(F.ageIdx?'Última hora':'Todo el rango');}
 function qZone(){if(F.zone){clearZone();return;}if(document.body.classList.contains('sb-full'))setSbMode('normal');startDraw();}
 function qPause(){document.getElementById('autoBtn').click();}
 function qFs(){try{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen();}catch(e){toast('No disponible');}}
@@ -6657,6 +6840,59 @@ def _sec_headers(resp):
     return resp
 
 
+def _net_ok() -> bool:
+    """¿Hay internet/DNS ahora mismo? (cacheado 20 s)"""
+    now = time.time()
+    if now - _NET["t"] < 20:
+        return _NET["ok"]
+    ok = False
+    for host in ("one.one.one.one", "www.google.com", "api.gdeltproject.org"):
+        try:
+            socket.getaddrinfo(host, 443)
+            ok = True
+            break
+        except OSError:
+            continue
+    _NET.update(t=now, ok=ok)
+    return ok
+
+
+_NET = {"t": 0.0, "ok": True}
+_fa_prev = base.fetch_all
+
+
+def _fetch_all_resilient() -> Dict[str, Any]:
+    """Si no hay red (DNS caído / VPN cortada) y el ciclo sale vacío, se muestran las últimas alertas guardadas
+    (últimas 12 h) marcadas como 'caché', para que el mapa no quede en blanco. Avisa claramente del problema."""
+    res = _fa_prev()
+    try:
+        if not _net_ok():
+            res.setdefault("errors", []).insert(0, {"source": "RED", "error": "sin DNS/Internet",
+                "message": "⚠ SIN INTERNET / DNS: no se puede resolver ningún dominio. Revisa tu conexión o VPN. Se muestran datos guardados.",
+                "timestamp": datetime.now(timezone.utc).isoformat()})
+        if not res.get("alerts"):
+            rows = v26_rows(12, limit=1500)
+            if rows:
+                _flag_rows(rows)
+                for r in rows:
+                    r["tags"] = list(r.get("tags") or []) + ["caché"]
+                    r["description"] = "[caché] " + r["description"] if not r["description"].startswith("[caché]") else r["description"]
+                res["alerts"] = rows
+                st = res.setdefault("stats", {})
+                st["total"] = len(rows)
+                st["offline_cache"] = len(rows)
+                st["critical"] = sum(1 for r in rows if r["severity"] == "critical")
+                st["by_severity"] = dict(Counter(r["severity"] for r in rows))
+                st["by_source"] = dict(Counter(r["source"] for r in rows))
+                st["by_type"] = dict(Counter(r["type"] for r in rows))
+    except Exception:
+        logging.getLogger("gewom").exception("fallback de caché")
+    return res
+
+
+base.fetch_all = _fetch_all_resilient
+
+
 _q_before_guard = base.query_history
 
 
@@ -6692,6 +6928,11 @@ if __name__ == "__main__":
           f"comunicados {len(base.STATEMENT_FEEDS)} · estatales {len(base.STATE_MEDIA_FEEDS)} · Telegram {len(base.TELEGRAM_CHANNELS)}")
     print("  Informe automático: " + (f"cada {REPORT_INTERVAL_MIN:g} min en ./{REPORT_DIR}" if REPORT_INTERVAL_MIN > 0 else "desactivado"))
     print("  Notificaciones externas: " + (", ".join(n for n, ok in (("webhook", NOTIFY_WEBHOOK_URL), ("ntfy", NTFY_URL), ("telegram", TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)) if ok) or "no configuradas"))
+    _keys = [("NASA FIRMS", os.getenv("NASA_FIRMS_KEY", "") not in ("", "TU_MAP_KEY_AQUI")), ("NewsAPI", bool(os.getenv("NEWSAPI_KEY"))),
+             ("OpenSky", bool(os.getenv("OPENSKY_USER"))), ("alerts.in.ua", bool(os.getenv("ALERTS_UA_TOKEN"))),
+             ("Telegram nativo", bool(os.getenv("TG_API_ID") and os.getenv("TG_API_HASH") and base.TELETHON_OK)), ("DeepL", bool(os.getenv("DEEPL_API_KEY")))]
+    print("  Claves: " + " · ".join(f"{n} {'✔' if ok else '—'}" for n, ok in _keys))
+    print("  (todas opcionales; mira el archivo .env.example para activarlas)")
     print("=" * 62)
     threading.Thread(target=base._startup_diag, daemon=True).start()
     if REPORT_INTERVAL_MIN > 0:
