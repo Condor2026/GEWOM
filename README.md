@@ -56,6 +56,7 @@ Servidor local en `http://127.0.0.1:5000` con dashboard web, API JSON, historial
 
 ## 🧭 ¿Qué es GEWOM y para qué sirve?
 
+![Condor](Analytic.png)
 GEWOM es un **agregador OSINT de alerta temprana** pensado para **investigadores, periodistas, analistas y ciudadanos informados** que quieren ver en un solo panel lo que está pasando en zonas de conflicto activo (Ucrania, Israel/Medio Oriente, etc.) leyendo **fuentes públicas**:
 
 - 🚨 **Alertas en tiempo real** de defensa civil: Israel (Tzeva Adom, Oref) y Ucrania (alerts.com.ua, Ubilling, alerts.in.ua, Kyiv Digital, Neptun).
@@ -74,6 +75,8 @@ GEWOM es un **agregador OSINT de alerta temprana** pensado para **investigadores
 ---
 
 ## 🎯 ¿A qué tipo de usuario sirve?
+
+![Condor](Correlacions.png)
 
 | Perfil | Uso típico |
 |--------|------------|
@@ -156,12 +159,16 @@ Al abrir el panel tienes varias pestañas:
 
 ### 4️⃣ Flujo típico de uso
 
+[Condor](Graficos.png)
+
 1. **Abres el panel** → miras la pestaña **ALERTAS**.
 2. **Filtra por severidad** (`critical` primero) y por **creadibilidad A/B** si quieres solo fuentes sólidas.
 3. **Si ves algo raro** (explosión candidata, comunicado nuclear, movilización), **cruzas con la prensa** de la misma zona y hora.
 4. **Revisas la pestaña ERRORES** si una fuente concreta no devuelve nada (a veces las APIs públicas bloquean por IP).
 5. **Si quieres seguir un canal**, ve a **TELEGRAM → BUSCAR**, pega `@canal`, previsualiza y pulsa **Añadir**.
 6. **Si quieres guardar lo de hoy**, ve a **HISTORIAL** y pulsa **Exportar CSV**.
+
+![Condor](Grafo.png)
 
 ### 5️⃣ Configuración opcional (solo si la necesitas)
 
