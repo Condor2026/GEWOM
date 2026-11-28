@@ -157,7 +157,7 @@ Al abrir el panel tienes varias pestañas:
 | **TELEGRAM** | Lista de canales activos (built-in + custom). Puedes añadir un canal por `@usuario` o borrarlo. | Ampliar la monitorización a tus propios canales. |
 | **BUSCAR** | Buscador de canales/grupos públicos de Telegram (DuckDuckGo + Bing + Telethon opcional) y vista previa de mensajes. | Encontrar canales nuevos sin salir del panel. |
 
-[Condor](Graficos.png)
+![Condor](Graficos.png)
 
 ### 4️⃣ Flujo típico de uso
 
