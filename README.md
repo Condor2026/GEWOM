@@ -507,5 +507,3 @@ Proyecto **OSINT puro** con fines de investigación. Las alertas pueden ser **fa
 
 MIT — ver [LICENSE](LICENSE).
 
----
-````
